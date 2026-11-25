@@ -1,0 +1,139 @@
+{
+  "entities": {
+    "KnowledgeSource": {
+      "title": "KnowledgeSource",
+      "description": "Builder project document, brochure text, or pricing note used to ground the buyer AI concierge.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Display title of the project dossier or uploaded PDF brochure.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "type": {
+          "type": "string",
+          "description": "Source origin format.",
+          "enum": ["note", "pdf"]
+        },
+        "content": {
+          "type": "string",
+          "description": "Full text content extracted from PDF or entered by the builder.",
+          "minLength": 1,
+          "maxLength": 500000
+        },
+        "charCount": {
+          "type": "integer",
+          "description": "Character count of the content field."
+        },
+        "pageCount": {
+          "type": "integer",
+          "description": "Number of pages if extracted from a PDF brochure."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original PDF filename if uploaded.",
+          "maxLength": 255
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the source is currently active for grounding buyer chat answers."
+        },
+        "isSample": {
+          "type": "boolean",
+          "description": "Whether this entry is the pre-loaded sample project dossier."
+        },
+        "authorId": {
+          "type": "string",
+          "description": "Identifier of the builder workspace session that created the document.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the document was last edited."
+        }
+      },
+      "required": [
+        "title",
+        "type",
+        "content",
+        "charCount",
+        "isActive",
+        "authorId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SalesInquiry": {
+      "title": "SalesInquiry",
+      "description": "Buyer callback and site-visit request submitted through the AuraEstate concierge.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Full name of the prospective buyer.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "contact": {
+          "type": "string",
+          "description": "Phone number or email address for follow-up.",
+          "minLength": 4,
+          "maxLength": 160
+        },
+        "preferredUnit": {
+          "type": "string",
+          "description": "Selected unit configuration interest.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional questions or preferred site-visit timing.",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "description": "Follow-up workflow status managed by Builder Admin.",
+          "enum": ["new", "contacted", "scheduled", "closed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the inquiry was submitted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the inquiry status was last updated."
+        }
+      },
+      "required": [
+        "name",
+        "contact",
+        "preferredUnit",
+        "notes",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/knowledge_sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/KnowledgeSource" },
+      "description": "Publicly accessible project dossiers and builder-managed knowledge documents."
+    },
+    "/sales_inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/SalesInquiry" },
+      "description": "Buyer callback requests submitted from Buyer Chat and managed in Builder Admin."
+    }
+  }
+}

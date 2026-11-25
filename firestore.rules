@@ -1,0 +1,113 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation blueprint: KnowledgeSource
+    function isValidKnowledgeSource(data) {
+      return data.keys().hasAll([
+        'title', 'type', 'content', 'charCount', 'isActive', 'authorId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'type', 'content', 'charCount', 'pageCount', 'fileName', 'isActive', 'isSample', 'authorId', 'createdAt', 'updatedAt'
+      ])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+      && data.type in ['note', 'pdf']
+      && data.content is string && data.content.size() >= 1 && data.content.size() <= 500000
+      && data.charCount is int && data.charCount >= 1 && data.charCount <= 500000
+      && data.isActive is bool
+      && data.authorId is string && isValidId(data.authorId)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp
+      && (!('pageCount' in data) || (data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 5000))
+      && (!('fileName' in data) || (data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255))
+      && (!('isSample' in data) || data.isSample is bool);
+    }
+
+    // Validation blueprint: SalesInquiry
+    function isValidSalesInquiry(data) {
+      return data.keys().hasAll([
+        'name', 'contact', 'preferredUnit', 'notes', 'status', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'name', 'contact', 'preferredUnit', 'notes', 'status', 'createdAt', 'updatedAt'
+      ])
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.contact is string && data.contact.size() >= 4 && data.contact.size() <= 160
+      && data.preferredUnit is string && data.preferredUnit.size() >= 1 && data.preferredUnit.size() <= 120
+      && data.notes is string && data.notes.size() <= 2000
+      && data.status in ['new', 'contacted', 'scheduled', 'closed']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // Connection probe document (read-only health check)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Knowledge sources: public access (no sign-in required) with strict schema & timestamp validation
+    match /knowledge_sources/{sourceId} {
+      allow get: if isValidId(sourceId);
+      allow list: if true;
+
+      allow create: if isValidId(sourceId)
+        && isValidKnowledgeSource(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(sourceId)
+        && isValidKnowledgeSource(incoming())
+        && incoming().authorId == existing().authorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'charCount', 'isActive', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+        );
+
+      allow delete: if isValidId(sourceId);
+    }
+
+    // Sales inquiries: public Buyer submission & public Builder Admin management (no sign-in required)
+    match /sales_inquiries/{inquiryId} {
+      allow get: if isValidId(inquiryId);
+      allow list: if true;
+
+      allow create: if isValidId(inquiryId)
+        && isValidSalesInquiry(incoming())
+        && incoming().status == 'new'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(inquiryId)
+        && isValidSalesInquiry(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().name == existing().name
+        && incoming().contact == existing().contact
+        && incoming().preferredUnit == existing().preferredUnit
+        && incoming().notes == existing().notes
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isValidId(inquiryId);
+    }
+  }
+}

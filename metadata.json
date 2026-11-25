@@ -1,0 +1,6 @@
+{
+  "name": "AuraEstate",
+  "description": "Luxury real-estate AI buyer concierge and builder knowledge base assistant powered by Google Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

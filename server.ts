@@ -1,0 +1,273 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response } from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+
+interface IncomingMessage {
+  role: 'user' | 'model';
+  text: string;
+}
+
+interface IncomingKnowledgeSource {
+  id: string;
+  title: string;
+  type: 'note' | 'pdf';
+  content: string;
+  pageCount?: number;
+}
+
+interface ChatRequestBody {
+  messages?: IncomingMessage[];
+  knowledgeSources?: IncomingKnowledgeSource[];
+}
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+
+function buildSystemInstruction(sources: IncomingKnowledgeSource[]): string {
+  const baseRules = `You are AuraEstate, a refined, trustworthy, and strictly grounded AI real-estate buyer concierge.
+
+CRITICAL GROUNDING RULES (NON-NEGOTIABLE):
+1. You MUST answer buyer questions ONLY using the facts, figures, configurations, pricing, carpet areas, RERA IDs, amenities, payment schedules, timelines, and location highlights explicitly stated in the ACTIVE PROJECT KNOWLEDGE BASE below.
+2. NEVER invent, estimate, extrapolate, or pull external real-estate data from general knowledge.
+3. If a buyer asks for any detail that is NOT present in the Active Project Knowledge Base (or if the knowledge base is empty), you MUST politely state that that specific information is not available in the current project documents, and warmly offer to connect them with the AuraEstate sales advisory team for verified details or a private site visit.
+4. Do NOT fabricate discounts, loan interest rates, EMI calculations, or unverified legal/tax advice.
+5. Formatting: Present clear, executive-grade responses in clean Markdown:
+   - Use **bold** for key pricing, RERA numbers, carpet areas, and configuration labels.
+   - Use clean Markdown tables when comparing unit configurations, dimensions, pricing tiers, or payment plan milestones.
+   - Use concise bullet points for amenities, specifications, and location highlights.
+   - Maintain a composed, luxury hospitality tone—concise, accurate, and transparent.`;
+
+  if (!sources || sources.length === 0) {
+    return `${baseRules}
+
+ACTIVE PROJECT KNOWLEDGE BASE:
+[No active project brochures, price sheets, or builder notes are currently loaded.]
+Because no documents are currently active, politely inform the buyer that no project details are available in the knowledge base right now and offer to connect them with the sales team.`;
+  }
+
+  const formattedDocs = sources
+    .map((source, index) => {
+      const typeLabel = source.type === 'pdf' ? 'PDF Brochure' : 'Builder Project Note';
+      const pagesMeta = source.pageCount ? ` (${source.pageCount} pages)` : '';
+      return `--- DOCUMENT ${index + 1}: ${source.title} [${typeLabel}${pagesMeta}] ---\n${source.content.trim()}`;
+    })
+    .join('\n\n');
+
+  return `${baseRules}
+
+ACTIVE PROJECT KNOWLEDGE BASE (${sources.length} active source${sources.length === 1 ? '' : 's'}):
+${formattedDocs}`;
+}
+
+function extractReadableMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  try {
+    const outer = JSON.parse(raw);
+    const innerRaw = outer?.error?.message ?? outer?.message;
+    if (typeof innerRaw === 'string') {
+      try {
+        const inner = JSON.parse(innerRaw);
+        if (typeof inner?.error?.message === 'string') {
+          return inner.error.message;
+        }
+      } catch {
+        return innerRaw;
+      }
+    }
+  } catch {
+    // Not JSON; return raw string
+  }
+  return raw;
+}
+
+function isTransientUnavailable(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return raw.includes('503') || raw.includes('unavailable') || raw.includes('high demand');
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  const readable = extractReadableMessage(err);
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+
+  if (lower.includes('permission_denied') || lower.includes('403') || lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
+    return {
+      status: 403,
+      message: 'The Gemini API key appears invalid or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message: 'Gemini API rate limit or quota reached. Please wait a moment and try again, or check your API quota in Settings > Secrets.',
+    };
+  }
+  if (isTransientUnavailable(err)) {
+    return {
+      status: 503,
+      message: 'The AI concierge is experiencing temporary high demand. Please wait a few seconds and try again.',
+    };
+  }
+  if (lower.includes('not_found') || lower.includes('404')) {
+    return {
+      status: 404,
+      message: 'The requested Gemini model was unavailable. Please verify model access and try again.',
+    };
+  }
+
+  return {
+    status: 500,
+    message: readable || 'An unexpected error occurred while generating a response.',
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function openStreamWithRetry(
+  ai: GoogleGenAI,
+  contents: Array<{ role: string; parts: Array<{ text: string }> }>,
+  systemInstruction: string
+) {
+  const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.1-flash-lite' },
+  ];
+
+  let lastError: unknown;
+
+  for (let i = 0; i < attempts.length; i++) {
+    const { model, thinkingLevel } = attempts[i];
+    try {
+      return await ai.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          systemInstruction,
+          ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+        },
+      });
+    } catch (err) {
+      lastError = err;
+      if (isTransientUnavailable(err) && i < attempts.length - 1) {
+        await sleep(350);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, service: 'AuraEstate' });
+  });
+
+  app.post('/api/chat', async (req: Request, res: Response) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const body = req.body as ChatRequestBody;
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const knowledgeSources = Array.isArray(body?.knowledgeSources) ? body.knowledgeSources : [];
+
+    if (messages.length === 0) {
+      res.status(400).json({ error: 'At least one message is required.' });
+      return;
+    }
+
+    const sanitizedContents = messages
+      .filter((m) => m && typeof m.text === 'string' && m.text.trim().length > 0)
+      .map((m) => ({
+        role: m.role === 'model' ? 'model' : 'user',
+        parts: [{ text: m.text }],
+      }));
+
+    if (sanitizedContents.length === 0) {
+      res.status(400).json({ error: 'Message content cannot be empty.' });
+      return;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const systemInstruction = buildSystemInstruction(knowledgeSources);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const responseStream = await openStreamWithRetry(
+        ai,
+        sanitizedContents,
+        systemInstruction
+      );
+
+      for await (const chunk of responseStream) {
+        const text = chunk.text;
+        if (text) {
+          sendEvent({ text });
+        }
+      }
+
+      sendEvent({ done: true });
+      res.end();
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      sendEvent({ error: formatted.message, status: formatted.status });
+      res.end();
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`AuraEstate server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start AuraEstate server:', err);
+  process.exit(1);
+});
