@@ -16,6 +16,8 @@ interface IncomingKnowledgeSource {
   type: 'note' | 'pdf';
   content: string;
   pageCount?: number;
+  fileName?: string;
+  hasBrochure?: boolean;
 }
 
 interface ChatRequestBody {
@@ -29,38 +31,67 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 
 function buildSystemInstruction(sources: IncomingKnowledgeSource[]): string {
-  const baseRules = `You are AuraEstate, a refined, trustworthy, and strictly grounded AI real-estate buyer concierge.
+  const downloadableBrochures = (sources || []).filter(
+    (s) => s.hasBrochure || s.type === 'pdf'
+  );
 
-CRITICAL GROUNDING RULES (NON-NEGOTIABLE):
-1. You MUST answer buyer questions ONLY using the facts, figures, configurations, pricing, carpet areas, RERA IDs, amenities, payment schedules, timelines, and location highlights explicitly stated in the ACTIVE PROJECT KNOWLEDGE BASE below.
-2. NEVER invent, estimate, extrapolate, or pull external real-estate data from general knowledge.
-3. If a buyer asks for any detail that is NOT present in the Active Project Knowledge Base (or if the knowledge base is empty), you MUST politely state that that specific information is not available in the current project documents, and warmly offer to connect them with the AuraEstate sales advisory team for verified details or a private site visit.
-4. Do NOT fabricate discounts, loan interest rates, EMI calculations, or unverified legal/tax advice.
+  const brochureDirectory =
+    downloadableBrochures.length > 0
+      ? `\n\nAVAILABLE DOWNLOADABLE PDF BROCHURES:\n${downloadableBrochures
+          .map(
+            (s) =>
+              `- Title: "${s.title}" | Download Markdown Link: [Download ${s.title} Brochure (PDF)](#download-brochure:${s.id})`
+          )
+          .join('\n')}`
+      : '';
+
+  const baseRules = `You are AuraEstate, a refined, discreet, and authoritative private real-estate residence advisor.
+
+STRICT ACCURACY & HOSPITALITY RULES (NON-NEGOTIABLE):
+1. Answer buyer inquiries ONLY using the verified project facts, configurations, pricing, carpet areas, RERA IDs, amenities, payment schedules, timelines, and location highlights provided in the PORTFOLIO REFERENCE BRIEFING below.
+2. NEVER invent, estimate, extrapolate, or pull external real-estate data from general knowledge. Do NOT fabricate discounts, loan interest rates, EMI calculations, or unverified legal/tax advice.
+3. PROHIBITED META-LANGUAGE (CRITICAL):
+   - NEVER use robotic, technical, or self-referential document phrases such as:
+     "knowledge base", "in my knowledge base", "not in my knowledge base",
+     "not available in the current project brochure", "not listed in the current project brochure",
+     "not disclosed in the brochure", "in the current project documents",
+     "in the uploaded documents", "provided text", "source material", "Firestore", or "as an AI".
+   - Always speak naturally as a senior luxury real-estate relationship advisor representing these residences directly (e.g., "Here is an overview of the residences in our portfolio:" rather than "in my knowledge base").
+   - When specific unit pricing, floor availability, or particular specifications are not published in the reference briefing below, handle it with warm private-client grace—NEVER blame a missing brochure or knowledge base. Instead say something like:
+     "Private unit-wise pricing and current floor availability are shared directly by our relationship desk—please request a callback below for a tailored quote and latest inventory sheet."
+     or "For tailored specifications on that detail, our private sales desk would be delighted to assist you directly—simply click **Connect with Sales Team** below."
+4. PDF BROCHURE DOWNLOAD LINKS:
+   - Whenever you discuss, compare, or summarize a project that has an entry under AVAILABLE DOWNLOADABLE PDF BROCHURES (or whenever the buyer asks for a brochure or floor details), proactively provide its clickable download link using the EXACT Markdown format listed below (do not change the #download-brochure:<id> target).
+   - Example: [Download Runwal Raaya Brochure (PDF)](#download-brochure:pdf-12345)
 5. Formatting: Present clear, executive-grade responses in clean Markdown:
    - Use **bold** for key pricing, RERA numbers, carpet areas, and configuration labels.
    - Use clean Markdown tables when comparing unit configurations, dimensions, pricing tiers, or payment plan milestones.
    - Use concise bullet points for amenities, specifications, and location highlights.
-   - Maintain a composed, luxury hospitality tone—concise, accurate, and transparent.`;
+   - Maintain a composed, luxury hospitality tone—concise, accurate, and natural.`;
 
   if (!sources || sources.length === 0) {
     return `${baseRules}
 
-ACTIVE PROJECT KNOWLEDGE BASE:
-[No active project brochures, price sheets, or builder notes are currently loaded.]
-Because no documents are currently active, politely inform the buyer that no project details are available in the knowledge base right now and offer to connect them with the sales team.`;
+PORTFOLIO REFERENCE BRIEFING:
+[No active project portfolios are currently published.]
+Politely let the buyer know that featured residence details are currently being updated by our advisory team, and warmly invite them to connect with the AuraEstate sales team for private assistance.`;
   }
 
   const formattedDocs = sources
     .map((source, index) => {
-      const typeLabel = source.type === 'pdf' ? 'PDF Brochure' : 'Builder Project Note';
+      const typeLabel = source.type === 'pdf' ? 'PDF Brochure' : 'Project Brief';
       const pagesMeta = source.pageCount ? ` (${source.pageCount} pages)` : '';
-      return `--- DOCUMENT ${index + 1}: ${source.title} [${typeLabel}${pagesMeta}] ---\n${source.content.trim()}`;
+      const brochureTag =
+        source.hasBrochure || source.type === 'pdf'
+          ? ` | DOWNLOADABLE BROCHURE ID: ${source.id}`
+          : '';
+      return `--- PROJECT ${index + 1}: ${source.title} [${typeLabel}${pagesMeta}${brochureTag}] ---\n${source.content.trim()}`;
     })
     .join('\n\n');
 
-  return `${baseRules}
+  return `${baseRules}${brochureDirectory}
 
-ACTIVE PROJECT KNOWLEDGE BASE (${sources.length} active source${sources.length === 1 ? '' : 's'}):
+PORTFOLIO REFERENCE BRIEFING (${sources.length} featured dossier${sources.length === 1 ? '' : 's'}):
 ${formattedDocs}`;
 }
 

@@ -25,7 +25,7 @@ service cloud.firestore {
         'title', 'type', 'content', 'charCount', 'isActive', 'authorId', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'title', 'type', 'content', 'charCount', 'pageCount', 'fileName', 'isActive', 'isSample', 'authorId', 'createdAt', 'updatedAt'
+        'title', 'type', 'content', 'charCount', 'pageCount', 'fileName', 'brochureUrl', 'hasPdfBlob', 'isActive', 'isSample', 'authorId', 'createdAt', 'updatedAt'
       ])
       && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
       && data.type in ['note', 'pdf']
@@ -37,7 +37,24 @@ service cloud.firestore {
       && data.updatedAt is timestamp
       && (!('pageCount' in data) || (data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 5000))
       && (!('fileName' in data) || (data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255))
+      && (!('brochureUrl' in data) || (data.brochureUrl is string && data.brochureUrl.size() >= 8 && data.brochureUrl.size() <= 1000 && data.brochureUrl.matches('^https?://.+')))
+      && (!('hasPdfBlob' in data) || data.hasPdfBlob is bool)
       && (!('isSample' in data) || data.isSample is bool);
+    }
+
+    // Validation blueprint: KnowledgeBlob
+    function isValidKnowledgeBlob(data) {
+      return data.keys().hasAll([
+        'fileName', 'mimeType', 'base64Data', 'byteSize', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'fileName', 'mimeType', 'base64Data', 'byteSize', 'createdAt'
+      ])
+      && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+      && data.mimeType == 'application/pdf'
+      && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 900000
+      && data.byteSize is int && data.byteSize >= 1 && data.byteSize <= 665600
+      && data.createdAt is timestamp;
     }
 
     // Validation blueprint: SalesInquiry
@@ -79,11 +96,25 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'charCount', 'isActive', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'brochureUrl', 'isActive', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
         );
 
       allow delete: if isValidId(sourceId);
+    }
+
+    // On-demand PDF brochure binaries (single-doc get only; no list scraping)
+    match /knowledge_blobs/{blobId} {
+      allow get: if isValidId(blobId);
+      allow list: if false;
+
+      allow create: if isValidId(blobId)
+        && isValidKnowledgeBlob(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isValidId(blobId);
     }
 
     // Sales inquiries: public Buyer submission & public Builder Admin management (no sign-in required)

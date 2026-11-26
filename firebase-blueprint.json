@@ -35,6 +35,17 @@
           "description": "Original PDF filename if uploaded.",
           "maxLength": 255
         },
+        "brochureUrl": {
+          "type": "string",
+          "description": "Optional direct HTTPS/HTTP URL to the official downloadable PDF brochure.",
+          "minLength": 8,
+          "maxLength": 1000,
+          "pattern": "^https?://.+"
+        },
+        "hasPdfBlob": {
+          "type": "boolean",
+          "description": "Whether the original PDF binary is stored in /knowledge_blobs/{sourceId}."
+        },
         "isActive": {
           "type": "boolean",
           "description": "Whether the source is currently active for grounding buyer chat answers."
@@ -69,6 +80,46 @@
         "authorId",
         "createdAt",
         "updatedAt"
+      ]
+    },
+    "KnowledgeBlob": {
+      "title": "KnowledgeBlob",
+      "description": "Original PDF brochure binary payload stored as base64 for direct buyer downloads.",
+      "type": "object",
+      "properties": {
+        "fileName": {
+          "type": "string",
+          "description": "Download filename ending in .pdf.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the stored brochure.",
+          "enum": ["application/pdf"]
+        },
+        "base64Data": {
+          "type": "string",
+          "description": "Base64-encoded PDF file bytes (max ~650 KB raw file).",
+          "minLength": 10,
+          "maxLength": 900000
+        },
+        "byteSize": {
+          "type": "integer",
+          "description": "Original PDF file size in bytes (max 665600)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the blob was stored."
+        }
+      },
+      "required": [
+        "fileName",
+        "mimeType",
+        "base64Data",
+        "byteSize",
+        "createdAt"
       ]
     },
     "SalesInquiry": {
@@ -130,6 +181,10 @@
     "/knowledge_sources/{sourceId}": {
       "schema": { "$ref": "#/entities/KnowledgeSource" },
       "description": "Publicly accessible project dossiers and builder-managed knowledge documents."
+    },
+    "/knowledge_blobs/{blobId}": {
+      "schema": { "$ref": "#/entities/KnowledgeBlob" },
+      "description": "On-demand downloadable PDF brochure binaries keyed by matching sourceId."
     },
     "/sales_inquiries/{inquiryId}": {
       "schema": { "$ref": "#/entities/SalesInquiry" },

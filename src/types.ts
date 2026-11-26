@@ -8,11 +8,20 @@ export interface KnowledgeSource {
   charCount: number;
   pageCount?: number;
   fileName?: string;
+  brochureUrl?: string;
+  hasPdfBlob?: boolean;
   isActive: boolean;
   isSample?: boolean;
   authorId: string;
   addedAt: string;
   updatedAt: string;
+}
+
+export interface KnowledgeBlob {
+  fileName: string;
+  mimeType: 'application/pdf';
+  base64Data: string;
+  byteSize: number;
 }
 
 export interface ChatMessage {

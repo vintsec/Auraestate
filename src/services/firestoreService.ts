@@ -2,6 +2,7 @@ import {
   Timestamp,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   onSnapshot,
@@ -20,6 +21,7 @@ import {
   handleFirestoreError,
 } from '../firebase';
 import type {
+  KnowledgeBlob,
   KnowledgeSource,
   KnowledgeSourceType,
   SalesInquiry,
@@ -27,6 +29,7 @@ import type {
 } from '../types';
 
 const KNOWLEDGE_COLLECTION = 'knowledge_sources';
+const KNOWLEDGE_BLOBS_COLLECTION = 'knowledge_blobs';
 const INQUIRIES_COLLECTION = 'sales_inquiries';
 const ADMINS_COLLECTION = 'admins';
 
@@ -34,6 +37,10 @@ const ADMINS_COLLECTION = 'admins';
 export const MAX_TITLE_LEN = 200;
 export const MAX_CONTENT_LEN = 500000;
 export const MAX_FILENAME_LEN = 255;
+export const MIN_BROCHURE_URL_LEN = 8;
+export const MAX_BROCHURE_URL_LEN = 1000;
+export const MAX_PDF_BLOB_BYTES = 665600; // 650 KB raw PDF ceiling
+export const MAX_PDF_BLOB_BASE64_LEN = 900000;
 export const MAX_INQUIRY_NAME_LEN = 120;
 export const MAX_INQUIRY_CONTACT_LEN = 160;
 export const MAX_INQUIRY_UNIT_LEN = 120;
@@ -49,6 +56,23 @@ function toIsoString(val: unknown): string {
   return new Date().toISOString();
 }
 
+export function sanitizeBrochureUrl(raw?: string): string | undefined {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (
+    trimmed.length < MIN_BROCHURE_URL_LEN ||
+    trimmed.length > MAX_BROCHURE_URL_LEN ||
+    !/^https?:\/\/.+/i.test(trimmed)
+  ) {
+    throw new Error(
+      'Brochure download URL must start with http:// or https:// and be under 1,000 characters.'
+    );
+  }
+  return trimmed;
+}
+
 function mapKnowledgeDoc(id: string, data: Record<string, unknown>): KnowledgeSource {
   const content = typeof data.content === 'string' ? data.content : '';
   return {
@@ -59,6 +83,8 @@ function mapKnowledgeDoc(id: string, data: Record<string, unknown>): KnowledgeSo
     charCount: typeof data.charCount === 'number' ? data.charCount : content.length,
     pageCount: typeof data.pageCount === 'number' ? data.pageCount : undefined,
     fileName: typeof data.fileName === 'string' ? data.fileName : undefined,
+    brochureUrl: typeof data.brochureUrl === 'string' ? data.brochureUrl : undefined,
+    hasPdfBlob: typeof data.hasPdfBlob === 'boolean' ? data.hasPdfBlob : undefined,
     isActive: Boolean(data.isActive),
     isSample: Boolean(data.isSample),
     authorId: typeof data.authorId === 'string' ? data.authorId : '',
@@ -160,6 +186,8 @@ export async function createKnowledgeSource(params: {
   content: string;
   pageCount?: number;
   fileName?: string;
+  brochureUrl?: string;
+  hasPdfBlob?: boolean;
   isActive?: boolean;
   isSample?: boolean;
   authorId: string;
@@ -169,6 +197,7 @@ export async function createKnowledgeSource(params: {
     `${params.type}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const sanitizedTitle = params.title.trim().slice(0, MAX_TITLE_LEN);
   const sanitizedContent = params.content.trim().slice(0, MAX_CONTENT_LEN);
+  const cleanBrochureUrl = sanitizeBrochureUrl(params.brochureUrl);
 
   if (!sanitizedTitle || !sanitizedContent) {
     throw new Error('Title and content are required.');
@@ -191,6 +220,12 @@ export async function createKnowledgeSource(params: {
   if (params.fileName) {
     payload.fileName = params.fileName.trim().slice(0, MAX_FILENAME_LEN);
   }
+  if (cleanBrochureUrl) {
+    payload.brochureUrl = cleanBrochureUrl;
+  }
+  if (params.hasPdfBlob !== undefined) {
+    payload.hasPdfBlob = params.hasPdfBlob;
+  }
   if (params.isSample !== undefined) {
     payload.isSample = params.isSample;
   }
@@ -204,12 +239,63 @@ export async function createKnowledgeSource(params: {
   }
 }
 
+export async function createKnowledgeBlob(
+  sourceId: string,
+  params: { fileName: string; base64Data: string; byteSize: number }
+): Promise<void> {
+  const cleanName = params.fileName.trim().slice(0, MAX_FILENAME_LEN) || 'brochure.pdf';
+  if (
+    params.byteSize < 1 ||
+    params.byteSize > MAX_PDF_BLOB_BYTES ||
+    params.base64Data.length < 10 ||
+    params.base64Data.length > MAX_PDF_BLOB_BASE64_LEN
+  ) {
+    throw new Error('PDF binary exceeds Firestore inline storage limit (650 KB).');
+  }
+
+  const path = `${KNOWLEDGE_BLOBS_COLLECTION}/${sourceId}`;
+  try {
+    await setDoc(doc(db, KNOWLEDGE_BLOBS_COLLECTION, sourceId), {
+      fileName: cleanName,
+      mimeType: 'application/pdf',
+      base64Data: params.base64Data,
+      byteSize: Math.floor(params.byteSize),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function getKnowledgeBlob(sourceId: string): Promise<KnowledgeBlob | null> {
+  const path = `${KNOWLEDGE_BLOBS_COLLECTION}/${sourceId}`;
+  try {
+    const snap = await getDoc(doc(db, KNOWLEDGE_BLOBS_COLLECTION, sourceId));
+    if (!snap.exists()) {
+      return null;
+    }
+    const data = snap.data();
+    if (typeof data.base64Data !== 'string') {
+      return null;
+    }
+    return {
+      fileName: typeof data.fileName === 'string' ? data.fileName : 'brochure.pdf',
+      mimeType: 'application/pdf',
+      base64Data: data.base64Data,
+      byteSize: typeof data.byteSize === 'number' ? data.byteSize : 0,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
 export async function updateKnowledgeSource(
   id: string,
-  updates: { title: string; content: string; isActive: boolean }
+  updates: { title: string; content: string; brochureUrl?: string; isActive: boolean }
 ): Promise<void> {
   const sanitizedTitle = updates.title.trim().slice(0, MAX_TITLE_LEN);
   const sanitizedContent = updates.content.trim().slice(0, MAX_CONTENT_LEN);
+  const cleanBrochureUrl = sanitizeBrochureUrl(updates.brochureUrl);
 
   if (!sanitizedTitle || !sanitizedContent) {
     throw new Error('Title and content cannot be empty.');
@@ -221,6 +307,7 @@ export async function updateKnowledgeSource(
       title: sanitizedTitle,
       content: sanitizedContent,
       charCount: sanitizedContent.length,
+      brochureUrl: cleanBrochureUrl ? cleanBrochureUrl : deleteField(),
       isActive: updates.isActive,
       updatedAt: serverTimestamp(),
     });
@@ -248,6 +335,7 @@ export async function deleteKnowledgeSource(id: string): Promise<void> {
   const path = `${KNOWLEDGE_COLLECTION}/${id}`;
   try {
     await deleteDoc(doc(db, KNOWLEDGE_COLLECTION, id));
+    await deleteDoc(doc(db, KNOWLEDGE_BLOBS_COLLECTION, id)).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
