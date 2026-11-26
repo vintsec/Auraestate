@@ -90,6 +90,11 @@ function isTransientUnavailable(err: unknown): boolean {
   return raw.includes('503') || raw.includes('unavailable') || raw.includes('high demand');
 }
 
+function isRateLimited(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return raw.includes('resource_exhausted') || raw.includes('429') || raw.includes('quota');
+}
+
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const readable = extractReadableMessage(err);
   const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -97,19 +102,21 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   if (lower.includes('permission_denied') || lower.includes('403') || lower.includes('api_key_invalid') || lower.includes('api key not valid')) {
     return {
       status: 403,
-      message: 'The Gemini API key appears invalid or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      message: 'The Gemini API key appears invalid or lacks permission. Please verify GEMINI_API_KEY in your environment settings.',
     };
   }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+  if (isRateLimited(err)) {
+    const detail = readable && readable.length < 220 ? ` (${readable})` : '';
     return {
       status: 429,
-      message: 'Gemini API rate limit or quota reached. Please wait a moment and try again, or check your API quota in Settings > Secrets.',
+      message: `Gemini API rate limit or quota reached${detail}. Please wait a moment or check your Google AI Studio quota/billing.`,
     };
   }
   if (isTransientUnavailable(err)) {
+    const detail = readable && readable.length < 220 ? ` (${readable})` : '';
     return {
       status: 503,
-      message: 'The AI concierge is experiencing temporary high demand. Please wait a few seconds and try again.',
+      message: `The AI concierge is experiencing temporary high demand${detail}. Please wait a few seconds and try again.`,
     };
   }
   if (lower.includes('not_found') || lower.includes('404')) {
@@ -129,23 +136,27 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function openStreamWithRetry(
+async function streamWithRetry(
   ai: GoogleGenAI,
   contents: Array<{ role: string; parts: Array<{ text: string }> }>,
-  systemInstruction: string
-) {
-  const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-    { model: 'gemini-3.1-flash-lite' },
+  systemInstruction: string,
+  onChunk: (text: string) => void
+): Promise<void> {
+  const attempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; delayMs: number }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 500 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 1200 },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 2000 },
+    { model: 'gemini-3.1-flash-lite', delayMs: 0 },
   ];
 
   let lastError: unknown;
 
   for (let i = 0; i < attempts.length; i++) {
-    const { model, thinkingLevel } = attempts[i];
+    const { model, thinkingLevel, delayMs } = attempts[i];
+    let emittedAnyChunk = false;
+
     try {
-      return await ai.models.generateContentStream({
+      const responseStream = await ai.models.generateContentStream({
         model,
         contents,
         config: {
@@ -153,10 +164,21 @@ async function openStreamWithRetry(
           ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
         },
       });
+
+      for await (const chunk of responseStream) {
+        const text = chunk.text;
+        if (text) {
+          emittedAnyChunk = true;
+          onChunk(text);
+        }
+      }
+      return;
     } catch (err) {
       lastError = err;
-      if (isTransientUnavailable(err) && i < attempts.length - 1) {
-        await sleep(350);
+      console.error(`[AuraEstate /api/chat] attempt ${i + 1} (${model}) failed:`, extractReadableMessage(err));
+      const retryable = isTransientUnavailable(err) || isRateLimited(err);
+      if (!emittedAnyChunk && retryable && i < attempts.length - 1) {
+        await sleep(delayMs);
         continue;
       }
       throw err;
@@ -175,7 +197,7 @@ async function startServer() {
   });
 
   app.post('/api/chat', async (req: Request, res: Response) => {
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets.',
@@ -225,18 +247,9 @@ async function startServer() {
     };
 
     try {
-      const responseStream = await openStreamWithRetry(
-        ai,
-        sanitizedContents,
-        systemInstruction
-      );
-
-      for await (const chunk of responseStream) {
-        const text = chunk.text;
-        if (text) {
-          sendEvent({ text });
-        }
-      }
+      await streamWithRetry(ai, sanitizedContents, systemInstruction, (text) => {
+        sendEvent({ text });
+      });
 
       sendEvent({ done: true });
       res.end();
