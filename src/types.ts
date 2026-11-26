@@ -20,8 +20,8 @@ export interface KnowledgeSource {
 export interface KnowledgeBlob {
   fileName: string;
   mimeType: 'application/pdf';
-  base64Data: string;
   byteSize: number;
+  chunkCount: number;
 }
 
 export interface ChatMessage {

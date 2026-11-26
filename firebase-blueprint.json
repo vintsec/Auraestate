@@ -84,12 +84,12 @@
     },
     "KnowledgeBlob": {
       "title": "KnowledgeBlob",
-      "description": "Original PDF brochure binary payload stored as base64 for direct buyer downloads.",
+      "description": "Metadata header for an original uploaded PDF brochure stored in chunks for exact buyer downloads.",
       "type": "object",
       "properties": {
         "fileName": {
           "type": "string",
-          "description": "Download filename ending in .pdf.",
+          "description": "Original download filename ending in .pdf.",
           "minLength": 1,
           "maxLength": 255
         },
@@ -98,27 +98,52 @@
           "description": "MIME type of the stored brochure.",
           "enum": ["application/pdf"]
         },
-        "base64Data": {
-          "type": "string",
-          "description": "Base64-encoded PDF file bytes (max ~650 KB raw file).",
-          "minLength": 10,
-          "maxLength": 900000
-        },
         "byteSize": {
           "type": "integer",
-          "description": "Original PDF file size in bytes (max 665600)."
+          "description": "Original PDF file size in bytes (max 20 MB / 20971520 bytes)."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of ordered binary base64 chunks stored under chunks subcollection (1..60)."
         },
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when the blob was stored."
+          "description": "Server timestamp when the blob metadata was created."
         }
       },
       "required": [
         "fileName",
         "mimeType",
-        "base64Data",
         "byteSize",
+        "chunkCount",
+        "createdAt"
+      ]
+    },
+    "KnowledgeBlobChunk": {
+      "title": "KnowledgeBlobChunk",
+      "description": "Ordered base64 slice of an original uploaded PDF brochure.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk sequence index (0..59)."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded slice of the original PDF file (max 650000 chars).",
+          "minLength": 1,
+          "maxLength": 650000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was stored."
+        }
+      },
+      "required": [
+        "index",
+        "data",
         "createdAt"
       ]
     },
@@ -184,7 +209,11 @@
     },
     "/knowledge_blobs/{blobId}": {
       "schema": { "$ref": "#/entities/KnowledgeBlob" },
-      "description": "On-demand downloadable PDF brochure binaries keyed by matching sourceId."
+      "description": "Metadata header for original uploaded PDF brochures keyed by matching sourceId."
+    },
+    "/knowledge_blobs/{blobId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/KnowledgeBlobChunk" },
+      "description": "Ordered base64 binary chunks of the original uploaded PDF file."
     },
     "/sales_inquiries/{inquiryId}": {
       "schema": { "$ref": "#/entities/SalesInquiry" },

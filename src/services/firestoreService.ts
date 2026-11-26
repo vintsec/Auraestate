@@ -21,7 +21,6 @@ import {
   handleFirestoreError,
 } from '../firebase';
 import type {
-  KnowledgeBlob,
   KnowledgeSource,
   KnowledgeSourceType,
   SalesInquiry,
@@ -30,6 +29,7 @@ import type {
 
 const KNOWLEDGE_COLLECTION = 'knowledge_sources';
 const KNOWLEDGE_BLOBS_COLLECTION = 'knowledge_blobs';
+const KNOWLEDGE_CHUNKS_SUBCOLLECTION = 'chunks';
 const INQUIRIES_COLLECTION = 'sales_inquiries';
 const ADMINS_COLLECTION = 'admins';
 
@@ -39,8 +39,9 @@ export const MAX_CONTENT_LEN = 500000;
 export const MAX_FILENAME_LEN = 255;
 export const MIN_BROCHURE_URL_LEN = 8;
 export const MAX_BROCHURE_URL_LEN = 1000;
-export const MAX_PDF_BLOB_BYTES = 665600; // 650 KB raw PDF ceiling
-export const MAX_PDF_BLOB_BASE64_LEN = 900000;
+export const MAX_PDF_BLOB_BYTES = 20 * 1024 * 1024; // 20 MB original PDF limit
+export const PDF_CHUNK_RAW_BYTES = 450000; // Divisible by 3 -> 600,000 base64 chars per chunk
+export const MAX_PDF_CHUNKS = 60;
 export const MAX_INQUIRY_NAME_LEN = 120;
 export const MAX_INQUIRY_CONTACT_LEN = 160;
 export const MAX_INQUIRY_UNIT_LEN = 120;
@@ -54,6 +55,24 @@ function toIsoString(val: unknown): string {
     return val;
   }
   return new Date().toISOString();
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const step = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 export function sanitizeBrochureUrl(raw?: string): string | undefined {
@@ -239,53 +258,193 @@ export async function createKnowledgeSource(params: {
   }
 }
 
-export async function createKnowledgeBlob(
+export async function deleteKnowledgeBlob(sourceId: string): Promise<void> {
+  const blobRef = doc(db, KNOWLEDGE_BLOBS_COLLECTION, sourceId);
+  try {
+    const snap = await getDoc(blobRef);
+    if (snap.exists()) {
+      const data = snap.data();
+      const count = typeof data.chunkCount === 'number' ? Math.min(data.chunkCount, MAX_PDF_CHUNKS) : 0;
+      const batchSize = 10;
+      for (let start = 0; start < count; start += batchSize) {
+        const end = Math.min(start + batchSize, count);
+        const deletions: Promise<void>[] = [];
+        for (let idx = start; idx < end; idx++) {
+          deletions.push(
+            deleteDoc(
+              doc(db, KNOWLEDGE_BLOBS_COLLECTION, sourceId, KNOWLEDGE_CHUNKS_SUBCOLLECTION, String(idx))
+            )
+          );
+        }
+        await Promise.all(deletions);
+      }
+      await deleteDoc(blobRef);
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function uploadOriginalPdfBlob(
   sourceId: string,
-  params: { fileName: string; base64Data: string; byteSize: number }
+  file: File,
+  onProgress?: (completedChunks: number, totalChunks: number) => void
 ): Promise<void> {
-  const cleanName = params.fileName.trim().slice(0, MAX_FILENAME_LEN) || 'brochure.pdf';
-  if (
-    params.byteSize < 1 ||
-    params.byteSize > MAX_PDF_BLOB_BYTES ||
-    params.base64Data.length < 10 ||
-    params.base64Data.length > MAX_PDF_BLOB_BASE64_LEN
-  ) {
-    throw new Error('PDF binary exceeds Firestore inline storage limit (650 KB).');
+  if (file.size < 1) {
+    throw new Error('The selected PDF file appears to be empty.');
+  }
+  if (file.size > MAX_PDF_BLOB_BYTES) {
+    throw new Error(
+      'PDF exceeds the 20 MB direct storage limit. You can paste an External Brochure Download URL instead.'
+    );
   }
 
-  const path = `${KNOWLEDGE_BLOBS_COLLECTION}/${sourceId}`;
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkPayloads: string[] = [];
+
+  for (let offset = 0; offset < bytes.length; offset += PDF_CHUNK_RAW_BYTES) {
+    const slice = bytes.subarray(offset, Math.min(offset + PDF_CHUNK_RAW_BYTES, bytes.length));
+    chunkPayloads.push(uint8ArrayToBase64(slice));
+  }
+
+  if (chunkPayloads.length < 1 || chunkPayloads.length > MAX_PDF_CHUNKS) {
+    throw new Error('PDF exceeds maximum chunk capacity.');
+  }
+
+  // Remove any previous blob chunks cleanly first
+  await deleteKnowledgeBlob(sourceId);
+
+  const cleanName = file.name.trim().slice(0, MAX_FILENAME_LEN) || 'brochure.pdf';
+  const blobPath = `${KNOWLEDGE_BLOBS_COLLECTION}/${sourceId}`;
+
   try {
     await setDoc(doc(db, KNOWLEDGE_BLOBS_COLLECTION, sourceId), {
       fileName: cleanName,
       mimeType: 'application/pdf',
-      base64Data: params.base64Data,
-      byteSize: Math.floor(params.byteSize),
+      byteSize: file.size,
+      chunkCount: chunkPayloads.length,
       createdAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
+    handleFirestoreError(err, OperationType.CREATE, blobPath);
+  }
+
+  // Write chunks in parallel batches of 5 (parent exists, satisfying Master Gate)
+  const batchSize = 5;
+  for (let start = 0; start < chunkPayloads.length; start += batchSize) {
+    const end = Math.min(start + batchSize, chunkPayloads.length);
+    const writes: Promise<void>[] = [];
+    for (let idx = start; idx < end; idx++) {
+      const chunkDocRef = doc(
+        db,
+        KNOWLEDGE_BLOBS_COLLECTION,
+        sourceId,
+        KNOWLEDGE_CHUNKS_SUBCOLLECTION,
+        String(idx)
+      );
+      writes.push(
+        setDoc(chunkDocRef, {
+          index: idx,
+          data: chunkPayloads[idx],
+          createdAt: serverTimestamp(),
+        })
+      );
+    }
+    try {
+      await Promise.all(writes);
+      onProgress?.(end, chunkPayloads.length);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `${blobPath}/chunks`);
+    }
   }
 }
 
-export async function getKnowledgeBlob(sourceId: string): Promise<KnowledgeBlob | null> {
-  const path = `${KNOWLEDGE_BLOBS_COLLECTION}/${sourceId}`;
+export async function attachOriginalPdfToSource(
+  sourceId: string,
+  file: File,
+  onProgress?: (completedChunks: number, totalChunks: number) => void
+): Promise<void> {
+  await uploadOriginalPdfBlob(sourceId, file, onProgress);
+
+  const path = `${KNOWLEDGE_COLLECTION}/${sourceId}`;
+  try {
+    await updateDoc(doc(db, KNOWLEDGE_COLLECTION, sourceId), {
+      hasPdfBlob: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function getOriginalPdfBlob(
+  sourceId: string
+): Promise<{ fileName: string; bytes: Uint8Array } | null> {
+  const blobPath = `${KNOWLEDGE_BLOBS_COLLECTION}/${sourceId}`;
   try {
     const snap = await getDoc(doc(db, KNOWLEDGE_BLOBS_COLLECTION, sourceId));
     if (!snap.exists()) {
       return null;
     }
-    const data = snap.data();
-    if (typeof data.base64Data !== 'string') {
+
+    const meta = snap.data();
+    const fileName = typeof meta.fileName === 'string' ? meta.fileName : 'brochure.pdf';
+
+    // Backwards-compatible support if a legacy single-doc base64Data exists
+    if (typeof meta.base64Data === 'string') {
+      return { fileName, bytes: base64ToUint8Array(meta.base64Data) };
+    }
+
+    const chunkCount = typeof meta.chunkCount === 'number' ? meta.chunkCount : 0;
+    if (chunkCount < 1 || chunkCount > MAX_PDF_CHUNKS) {
       return null;
     }
-    return {
-      fileName: typeof data.fileName === 'string' ? data.fileName : 'brochure.pdf',
-      mimeType: 'application/pdf',
-      base64Data: data.base64Data,
-      byteSize: typeof data.byteSize === 'number' ? data.byteSize : 0,
-    };
+
+    const decodedChunks: Uint8Array[] = new Array(chunkCount);
+    let totalBytes = 0;
+
+    const batchSize = 10;
+    for (let start = 0; start < chunkCount; start += batchSize) {
+      const end = Math.min(start + batchSize, chunkCount);
+      const reads: Promise<void>[] = [];
+      for (let idx = start; idx < end; idx++) {
+        reads.push(
+          getDoc(
+            doc(
+              db,
+              KNOWLEDGE_BLOBS_COLLECTION,
+              sourceId,
+              KNOWLEDGE_CHUNKS_SUBCOLLECTION,
+              String(idx)
+            )
+          ).then((chunkSnap) => {
+            if (!chunkSnap.exists()) {
+              throw new Error(`Missing brochure chunk ${idx + 1} of ${chunkCount}.`);
+            }
+            const chunkData = chunkSnap.data();
+            if (typeof chunkData.data !== 'string') {
+              throw new Error(`Invalid brochure chunk ${idx + 1}.`);
+            }
+            const chunkBytes = base64ToUint8Array(chunkData.data);
+            decodedChunks[idx] = chunkBytes;
+            totalBytes += chunkBytes.length;
+          })
+        );
+      }
+      await Promise.all(reads);
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of decodedChunks) {
+      combined.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    return { fileName, bytes: combined };
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
+    handleFirestoreError(err, OperationType.GET, blobPath);
   }
 }
 
@@ -334,8 +493,8 @@ export async function toggleKnowledgeSourceActive(
 export async function deleteKnowledgeSource(id: string): Promise<void> {
   const path = `${KNOWLEDGE_COLLECTION}/${id}`;
   try {
+    await deleteKnowledgeBlob(id);
     await deleteDoc(doc(db, KNOWLEDGE_COLLECTION, id));
-    await deleteDoc(doc(db, KNOWLEDGE_BLOBS_COLLECTION, id)).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }

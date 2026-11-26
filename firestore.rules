@@ -42,18 +42,31 @@ service cloud.firestore {
       && (!('isSample' in data) || data.isSample is bool);
     }
 
-    // Validation blueprint: KnowledgeBlob
+    // Validation blueprint: KnowledgeBlob (metadata header for chunked original PDF up to 20 MB)
     function isValidKnowledgeBlob(data) {
       return data.keys().hasAll([
-        'fileName', 'mimeType', 'base64Data', 'byteSize', 'createdAt'
+        'fileName', 'mimeType', 'byteSize', 'chunkCount', 'createdAt'
       ])
       && data.keys().hasOnly([
-        'fileName', 'mimeType', 'base64Data', 'byteSize', 'createdAt'
+        'fileName', 'mimeType', 'byteSize', 'chunkCount', 'createdAt'
       ])
       && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
       && data.mimeType == 'application/pdf'
-      && data.base64Data is string && data.base64Data.size() >= 10 && data.base64Data.size() <= 900000
-      && data.byteSize is int && data.byteSize >= 1 && data.byteSize <= 665600
+      && data.byteSize is int && data.byteSize >= 1 && data.byteSize <= 20971520
+      && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 60
+      && data.createdAt is timestamp;
+    }
+
+    // Validation blueprint: KnowledgeBlobChunk (ordered base64 slice of original PDF)
+    function isValidKnowledgeBlobChunk(data) {
+      return data.keys().hasAll([
+        'index', 'data', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'index', 'data', 'createdAt'
+      ])
+      && data.index is int && data.index >= 0 && data.index < 60
+      && data.data is string && data.data.size() >= 1 && data.data.size() <= 650000
       && data.createdAt is timestamp;
     }
 
@@ -96,14 +109,14 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'brochureUrl', 'isActive', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'brochureUrl', 'hasPdfBlob', 'isActive', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
         );
 
       allow delete: if isValidId(sourceId);
     }
 
-    // On-demand PDF brochure binaries (single-doc get only; no list scraping)
+    // On-demand original PDF brochure binaries (chunked up to 20 MB; single-doc get only)
     match /knowledge_blobs/{blobId} {
       allow get: if isValidId(blobId);
       allow list: if false;
@@ -115,6 +128,24 @@ service cloud.firestore {
       allow update: if false;
 
       allow delete: if isValidId(blobId);
+
+      // Master Gate: chunks require valid parent blob document
+      match /chunks/{chunkId} {
+        allow get: if isValidId(blobId)
+          && isValidId(chunkId)
+          && exists(/databases/$(database)/documents/knowledge_blobs/$(blobId));
+        allow list: if false;
+
+        allow create: if isValidId(blobId)
+          && isValidId(chunkId)
+          && isValidKnowledgeBlobChunk(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/knowledge_blobs/$(blobId));
+
+        allow update: if false;
+
+        allow delete: if isValidId(blobId) && isValidId(chunkId);
+      }
     }
 
     // Sales inquiries: public Buyer submission & public Builder Admin management (no sign-in required)

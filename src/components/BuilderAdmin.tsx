@@ -21,10 +21,9 @@ import { DEFAULT_KNOWLEDGE_SOURCES } from '../data/defaultKnowledge';
 import {
   MAX_BROCHURE_URL_LEN,
   MAX_CONTENT_LEN,
-  MAX_PDF_BLOB_BASE64_LEN,
   MAX_PDF_BLOB_BYTES,
   MAX_TITLE_LEN,
-  createKnowledgeBlob,
+  attachOriginalPdfToSource,
   createKnowledgeSource,
   deleteKnowledgeSource,
   deleteSalesInquiry,
@@ -36,7 +35,6 @@ import {
 import type { KnowledgeSource, SalesInquiry, SalesInquiryStatus } from '../types';
 import {
   downloadKnowledgeBrochure,
-  fileToBase64,
   isDownloadableBrochure,
 } from '../utils/pdfDownload';
 import { extractTextFromPdf } from '../utils/pdfExtractor';
@@ -85,9 +83,13 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
   const [actionError, setActionError] = useState('');
   const [busySourceId, setBusySourceId] = useState<string | null>(null);
   const [downloadingSourceId, setDownloadingSourceId] = useState<string | null>(null);
+  const [attachingSourceId, setAttachingSourceId] = useState<string | null>(null);
+  const [attachTargetId, setAttachTargetId] = useState<string | null>(null);
+  const [attachProgress, setAttachProgress] = useState('');
   const [isSeeding, setIsSeeding] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const parseReadableError = (err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err);
@@ -158,24 +160,6 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
 
       const docId = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const cleanTitle = file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim();
-      let storedExactBlob = false;
-
-      if (file.size <= MAX_PDF_BLOB_BYTES) {
-        setPdfProgress('Storing downloadable PDF brochure...');
-        try {
-          const base64Data = await fileToBase64(file);
-          if (base64Data.length <= MAX_PDF_BLOB_BASE64_LEN) {
-            await createKnowledgeBlob(docId, {
-              fileName: file.name,
-              base64Data,
-              byteSize: file.size,
-            });
-            storedExactBlob = true;
-          }
-        } catch {
-          storedExactBlob = false;
-        }
-      }
 
       setPdfProgress('Saving extracted document to Firestore...');
       await createKnowledgeSource({
@@ -186,17 +170,33 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
         pageCount: result.pageCount,
         fileName: file.name,
         brochureUrl: pdfBrochureUrl.trim() || undefined,
-        hasPdfBlob: storedExactBlob,
+        hasPdfBlob: false,
         isActive: true,
         authorId: PUBLIC_BUILDER_AUTHOR_ID,
       });
 
+      let storedExactBlob = false;
+      let downloadModeNote = '';
+
+      if (file.size <= MAX_PDF_BLOB_BYTES) {
+        setPdfProgress('Saving original PDF for buyer download...');
+        try {
+          await attachOriginalPdfToSource(docId, file, (done, total) => {
+            setPdfProgress(`Saving original PDF (${done}/${total} parts)...`);
+          });
+          storedExactBlob = true;
+          downloadModeNote = ' Original PDF saved for direct buyer download.';
+        } catch (blobErr) {
+          downloadModeNote = ` Parsed text saved, but original PDF storage failed (${parseReadableError(blobErr)}). You can retry via "Attach Original PDF".`;
+        }
+      } else {
+        downloadModeNote =
+          ' Parsed text saved. Original file exceeds 20 MB—paste an External Brochure Download URL to enable downloads.';
+      }
+
       setPdfBrochureUrl('');
-      setPdfStatus('success');
+      setPdfStatus(storedExactBlob || file.size > MAX_PDF_BLOB_BYTES ? 'success' : 'error');
       setPdfProgress('');
-      const downloadModeNote = storedExactBlob
-        ? ' Original PDF stored for direct buyer download.'
-        : ' Buyers can download a formatted PDF brochure or external link.';
       setPdfMessage(
         `Saved ${result.pageCount} ${result.pageCount === 1 ? 'page' : 'pages'} (${result.text.length.toLocaleString()} chars) from "${file.name}".${downloadModeNote}`
       );
@@ -272,6 +272,43 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
       setActionError(parseReadableError(err));
     } finally {
       setDownloadingSourceId(null);
+    }
+  };
+
+  const triggerAttachOriginalPdf = (sourceId: string) => {
+    setActionError('');
+    setAttachTargetId(sourceId);
+    attachFileInputRef.current?.click();
+  };
+
+  const handleAttachOriginalFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    const targetId = attachTargetId;
+    e.target.value = '';
+    if (!file || !targetId) return;
+
+    const isPdfMime =
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdfMime) {
+      setActionError('Please select a valid .pdf file to attach.');
+      return;
+    }
+
+    setActionError('');
+    setAttachingSourceId(targetId);
+    setAttachProgress('Uploading original PDF...');
+    try {
+      await attachOriginalPdfToSource(targetId, file, (done, total) => {
+        setAttachProgress(`Uploading (${done}/${total})...`);
+      });
+    } catch (err) {
+      setActionError(parseReadableError(err));
+    } finally {
+      setAttachingSourceId(null);
+      setAttachTargetId(null);
+      setAttachProgress('');
     }
   };
 
@@ -579,7 +616,7 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
                   Upload PDF Brochure or Price Sheet
                 </h2>
                 <p className="text-xs text-[#57534E] mt-0.5">
-                  Text is extracted in your browser and saved to Firestore. PDFs up to 650 KB also store the original file for buyer download.
+                  Text is extracted in your browser and the original PDF (up to 20 MB) is stored for exact buyer downloads.
                 </p>
               </div>
 
@@ -711,7 +748,16 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
                 </button>
               </div>
             ) : (
-              <ul className="divide-y divide-[#EFECE6]">
+              <>
+                <input
+                  ref={attachFileInputRef}
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  onChange={handleAttachOriginalFileChange}
+                  className="hidden"
+                  aria-label="Attach original PDF file"
+                />
+                <ul className="divide-y divide-[#EFECE6]">
                 {sources.map((src) => {
                   const isExpanded = expandedSourceId === src.id;
                   const isEditing = editingSourceId === src.id;
@@ -748,6 +794,14 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span className="text-[#8C6D3F] font-medium">Sample Dossier</span>
+                              </>
+                            )}
+                            {src.type === 'pdf' && !src.hasPdfBlob && !src.brochureUrl && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[#B45309] font-medium">
+                                  Original PDF not attached
+                                </span>
                               </>
                             )}
                           </div>
@@ -813,6 +867,28 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
                                 <Download className="w-3.5 h-3.5 text-[#8C6D3F]" />
                               )}
                               <span>PDF</span>
+                            </button>
+                          )}
+
+                          {!isEditing && src.type === 'pdf' && !src.hasPdfBlob && (
+                            <button
+                              type="button"
+                              disabled={attachingSourceId === src.id}
+                              onClick={() => triggerAttachOriginalPdf(src.id)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E6D5B8] bg-[#FDF9F2] text-xs font-medium text-[#8C6D3F] hover:border-[#8C6D3F] hover:bg-[#FAF3E6] transition-colors whitespace-nowrap disabled:opacity-50"
+                              aria-label={`Attach original PDF for ${src.title}`}
+                            >
+                              {attachingSourceId === src.id ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>{attachProgress || 'Uploading...'}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <FileUp className="w-3.5 h-3.5" />
+                                  <span>Attach Original PDF</span>
+                                </>
+                              )}
                             </button>
                           )}
 
@@ -946,7 +1022,8 @@ export const BuilderAdmin: React.FC<BuilderAdminProps> = ({
                     </li>
                   );
                 })}
-              </ul>
+                </ul>
+              </>
             )}
           </div>
         </div>

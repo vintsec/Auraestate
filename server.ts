@@ -32,7 +32,7 @@ const PORT = Number(process.env.PORT || 3000);
 
 function buildSystemInstruction(sources: IncomingKnowledgeSource[]): string {
   const downloadableBrochures = (sources || []).filter(
-    (s) => s.hasBrochure || s.type === 'pdf'
+    (s) => Boolean(s.hasBrochure)
   );
 
   const brochureDirectory =
@@ -82,7 +82,7 @@ Politely let the buyer know that featured residence details are currently being 
       const typeLabel = source.type === 'pdf' ? 'PDF Brochure' : 'Project Brief';
       const pagesMeta = source.pageCount ? ` (${source.pageCount} pages)` : '';
       const brochureTag =
-        source.hasBrochure || source.type === 'pdf'
+        source.hasBrochure
           ? ` | DOWNLOADABLE BROCHURE ID: ${source.id}`
           : '';
       return `--- PROJECT ${index + 1}: ${source.title} [${typeLabel}${pagesMeta}${brochureTag}] ---\n${source.content.trim()}`;
